@@ -5,6 +5,8 @@ from urllib.parse import urlparse
 import platform
 import shutil
 import time
+import os
+import subprocess
 from pathlib import Path
 
 # Constants
@@ -242,23 +244,43 @@ class BrowserHistory(Flox):
 
     def context_menu(self, data):
         self.add_item(
-            title="Open in browser",
+            title="Open in Default Browser",
             subtitle=data[0],
             icon=ICON_BROWSER,
             method=self.browser_open,
             parameters=[data[1]],
         )
         self.add_item(
-            title="Copy to clipboard",
+            title="Copy to Clipboard",
             subtitle=data[1],
             icon=ICON_FILE,
             method=self.copy_to_clipboard,
+            parameters=[data[1]],
+        )
+        self.add_item(
+            title="Open with Browser Tamer",
+            subtitle=data[0],
+            icon=ICON_PROGRAM,
+            method=self.open_with_bt,
             parameters=[data[1]],
         )
 
     def copy_to_clipboard(self, data):
         pyperclip.copy(data)
         self.show_msg("Copied!", f"{data}")
+
+    def open_with_bt(self, data):
+        bt_exe = Path(os.environ["LOCALAPPDATA"]) / "BrowserTamer" / "bt.exe"
+        if not bt_exe.exists():
+            self.show_msg("Browser Tamer not found", str(bt_exe))
+            return
+        try:
+            subprocess.Popen(
+                [str(bt_exe), "pick", data],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except OSError as e:
+            self.show_msg("Browser Tamer error", str(e))
 
     def run(self):
         pass
