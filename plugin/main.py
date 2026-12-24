@@ -1,4 +1,4 @@
-from flox import Flox, ICON_HISTORY, ICON_BROWSER, ICON_FILE
+from flox import Flox, ICON_HISTORY, ICON_BROWSER, ICON_FILE, ICON_PROGRAM
 import pyperclip
 import browsers
 from urllib.parse import urlparse
