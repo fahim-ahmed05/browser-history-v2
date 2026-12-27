@@ -91,7 +91,10 @@ class BrowserHistory(Flox):
             # Handle the manual custom profile choice robustly
             if browser_name == CUSTOM_PROFILE:
                 if not self.custom_paths:
-                    self.init_error = "Custom Profile selected, but no directory paths were provided in settings."
+                    self.init_error = (
+                        "We couldn't find your custom profile folder. "
+                        "Check the path in Flow Launcher settings."
+                    )
                     continue
                 for c_path in self.custom_paths:
                     try:
@@ -112,23 +115,32 @@ class BrowserHistory(Flox):
                             )
                             if b:
                                 self.browsers.append(b)
-                    except Exception as e:
-                        self.init_error = str(e)  # Bubbles the exact error up to the UI
+                    except Exception:
+                        self.init_error = (
+                            "We couldn't find your custom profile folder. "
+                            "Check the path in Flow Launcher settings."
+                        )
                 continue
 
             # Auto-detect standard profiles or search all
-            if self.search_all_profiles:
-                self.browsers.extend(
-                    browsers.get_all_profiles(browser_name, self.cache_dir)
+            try:
+                if self.search_all_profiles:
+                    self.browsers.extend(
+                        browsers.get_all_profiles(browser_name, self.cache_dir)
+                    )
+                else:
+                    b = browsers.get(
+                        browser_name,
+                        self.cache_dir,
+                        profile_last_updated=self.profile_last_updated,
+                    )
+                    if b:
+                        self.browsers.append(b)
+            except Exception:
+                self.init_error = (
+                    f"We couldn't find {browsers.display_name(browser_name)}'s history. "
+                    "Make sure it's installed and has been used at least once."
                 )
-            else:
-                b = browsers.get(
-                    browser_name,
-                    self.cache_dir,
-                    profile_last_updated=self.profile_last_updated,
-                )
-                if b:
-                    self.browsers.append(b)
 
         # In "All Browsers" mode, if a custom path is ALSO provided, append it
         if self.all_browsers_history and self.custom_paths:
@@ -173,14 +185,14 @@ class BrowserHistory(Flox):
 
         if not self.browsers and not self.init_error:
             self.init_error = (
-                "Could not locate any supported browser profile databases."
+                "No browsing history found yet. Open a browser, visit a page, then try again."
             )
 
     def query(self, query):
         if not self.browsers:
             self.add_item(
-                title="Browser not available",
-                subtitle=self.init_error or "Unknown error initializing browser.",
+                title="Browser history not available",
+                subtitle=self.init_error or "No browsing history found yet. Try again soon.",
             )
             return
 
@@ -189,7 +201,7 @@ class BrowserHistory(Flox):
 
             if getattr(self, "_warnings", None):
                 self.add_item(
-                    title="Some browsers or profiles were skipped",
+                    title="History couldn't load for some browsers",
                     subtitle="; ".join(self._warnings)[:150],
                     icon=ICON_BROWSER,
                 )
@@ -206,15 +218,16 @@ class BrowserHistory(Flox):
                     parameters=[item.url],
                     context=[item.title, item.url],
                 )
-        except Exception as e:
+        except Exception:
             self.add_item(
-                title="An error occurred",
-                subtitle=str(e),
+                title="Something went wrong",
+                subtitle=browsers.friendly_generic_error(),
             )
 
     def _get_combined_history(self, query):
         combined_history = []
-        self._warnings = []
+        locked_browsers = []
+        other_warnings = []
 
         for browser in self.browsers:
             try:
@@ -227,9 +240,19 @@ class BrowserHistory(Flox):
                 )
             except FileNotFoundError:
                 continue
-            except OSError as e:
-                self._warnings.append(f"{browser.name}: {e}")
+            except browsers.HistoryUnavailable:
+                locked_browsers.append(browsers.display_name(browser.name))
                 continue
+            except OSError:
+                other_warnings.append(
+                    f"{browsers.display_name(browser.name)} couldn't be loaded right now."
+                )
+                continue
+
+        self._warnings = []
+        if locked_browsers:
+            self._warnings.append(browsers.friendly_lock_message(locked_browsers))
+        self._warnings.extend(other_warnings)
 
         seen_urls = set()
         unique_history = []
@@ -279,8 +302,10 @@ class BrowserHistory(Flox):
                 [str(bt_exe), "pick", data],
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-        except OSError as e:
-            self.show_msg("Browser Tamer error", str(e))
+        except OSError:
+            self.show_msg(
+                "Browser Tamer", "Browser Tamer couldn't be opened. Make sure it's installed."
+            )
 
     def run(self):
         pass

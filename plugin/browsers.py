@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
 import sqlite3
 import time
 import hashlib
+import logging
 import tempfile
 from pathlib import Path
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 # Environment variables
 LOCAL_DATA = os.getenv("LOCALAPPDATA")
@@ -54,6 +56,223 @@ CHROMIUM_QUERY = (
 FIREFOX_QUERY = "SELECT url, title, visit_date FROM moz_places INNER JOIN moz_historyvisits ON moz_historyvisits.place_id = moz_places.id ORDER BY visit_date DESC"
 
 CHROMIUM_EPOCH_OFFSET = 11644473600
+
+logger = logging.getLogger(__name__)
+
+BACKUP_CONNECT_TIMEOUT = 0.1
+BACKUP_DEADLINE = 1.0
+BACKUP_SLEEP = 0.05
+BACKUP_PAGES = 1000
+LOCKED_CACHE_COOLDOWN = 10.0
+
+_LOCKED_UNTIL: Dict[str, float] = {}
+
+
+class DatabaseLocked(OSError):
+    """The browser currently holds a lock on its history database."""
+
+
+class BackupTimeout(OSError):
+    """The bounded SQLite backup did not finish within its time budget."""
+
+
+class HistoryUnavailable(OSError):
+    """A user-friendly error when history cannot be refreshed right now."""
+
+
+def display_name(name: str) -> str:
+    """Turn an internal browser/profile name into a friendly label."""
+    if name == "custom profile" or name.startswith("custom_profile"):
+        return "Custom Profile"
+    return name.replace("_", " ").title()
+
+
+def friendly_lock_message(names: List[str]) -> str:
+    """Short, non-technical message for browsers that are busy writing history."""
+    if not names:
+        return ""
+    if len(names) == 1:
+        return (
+            f"{names[0]} is updating its history right now. "
+            "Try your search again in a moment."
+        )
+    joined = ", ".join(names[:-1]) + f" and {names[-1]}"
+    return f"{joined} are updating their history. Try again in a moment."
+
+
+def friendly_generic_error() -> str:
+    return "Something went wrong loading history. Please try again."
+
+
+def _is_locked_error(exc: BaseException) -> bool:
+    if getattr(exc, "sqlite_errorname", None) in ("SQLITE_BUSY", "SQLITE_LOCKED"):
+        return True
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def _is_wal_database(path: Path) -> bool:
+    if Path(f"{path}-wal").exists():
+        return True
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(20)
+        return len(header) >= 20 and header[18] == 2 and header[19] == 2
+    except OSError:
+        return False
+
+
+def _freshness_mtime(path: Path) -> float:
+    """Latest modification time of a DB and its WAL/SHM companions."""
+    mtimes = []
+    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        try:
+            mtimes.append(candidate.stat().st_mtime)
+        except OSError:
+            pass
+    return max(mtimes) if mtimes else 0.0
+
+
+def _source_stat(path: Path):
+    try:
+        stat = path.stat()
+        return (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return None
+
+
+def _assert_valid_database(path: Path, writable: bool = False) -> None:
+    if writable:
+        connection = sqlite3.connect(str(path))
+    else:
+        connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    try:
+        check = connection.execute("PRAGMA quick_check").fetchone()
+        if not check or check[0] != "ok":
+            raise sqlite3.DatabaseError("integrity check failed")
+    finally:
+        connection.close()
+
+
+def _valid_cache(path: Path) -> bool:
+    if not path.exists():
+        return False
+    for writable in (False, True):
+        try:
+            _assert_valid_database(path, writable=writable)
+            return True
+        except (OSError, sqlite3.Error):
+            continue
+    return False
+
+
+def _staged_companions(temp_path: Path) -> Dict[str, Path]:
+    """Return any WAL/SHM files SQLite staged alongside a temp cache file."""
+    companions = {}
+    for suffix in ("-wal", "-shm"):
+        staged = Path(f"{temp_path}{suffix}")
+        if staged.exists():
+            companions[suffix] = staged
+    return companions
+
+
+def _cleanup_temp_staged(temp_path: Optional[Path]) -> None:
+    if temp_path is None:
+        return
+    paths = [temp_path] + list(_staged_companions(temp_path).values())
+    for path in paths:
+        try:
+            Path(path).unlink()
+        except OSError:
+            pass
+
+
+def _publish_cache(
+    target: Path, temp_path: Path, companion_targets: Dict[str, Path]
+) -> None:
+    """Atomically publish a fresh cache and replace/remove WAL companions."""
+    os.replace(temp_path, target)
+    for suffix in ("-wal", "-shm"):
+        final = Path(f"{target}{suffix}")
+        staged = companion_targets.get(suffix)
+        if staged is not None:
+            os.replace(staged, final)
+        else:
+            try:
+                final.unlink()
+            except OSError:
+                pass
+
+
+def _snapshot_via_backup(source_path: Path, temp_path: Path) -> None:
+    """Consistent snapshot through SQLite's backup API, bounded by a deadline."""
+    source_connection = None
+    destination_connection = None
+    deadline = time.monotonic() + BACKUP_DEADLINE
+    try:
+        source_connection = sqlite3.connect(
+            f"{source_path.as_uri()}?mode=ro",
+            uri=True,
+            timeout=BACKUP_CONNECT_TIMEOUT,
+        )
+        # Cheap probe fails fast if the browser holds an exclusive lock.
+        source_connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        destination_connection = sqlite3.connect(str(temp_path))
+        # Keep the cache a single self-contained file, even from a WAL source.
+        destination_connection.execute("PRAGMA journal_mode=DELETE")
+
+        def progress(status, remaining, total):
+            if time.monotonic() > deadline:
+                raise BackupTimeout("backup deadline exceeded")
+
+        source_connection.backup(
+            destination_connection,
+            pages=BACKUP_PAGES,
+            progress=progress,
+            sleep=BACKUP_SLEEP,
+        )
+        _assert_valid_database(temp_path)
+    finally:
+        if source_connection:
+            source_connection.close()
+        if destination_connection:
+            destination_connection.close()
+
+
+def _snapshot_via_copy(source_path: Path, temp_path: Path) -> None:
+    """Raw file snapshot for rollback-journal databases (no WAL to miss)."""
+    before = _source_stat(source_path)
+    shutil.copyfile(source_path, temp_path)
+    after = _source_stat(source_path)
+    if before != after:
+        raise OSError("source changed while copying")
+    _assert_valid_database(temp_path, writable=True)
+
+
+def _snapshot_via_wal_copy(source_path: Path, temp_path: Path) -> None:
+    """Best-effort cold-start snapshot of a locked WAL database + companions."""
+    suffixes = [
+        suffix
+        for suffix in ("-wal", "-shm")
+        if Path(f"{source_path}{suffix}").exists()
+    ]
+    if "-wal" not in suffixes:
+        raise OSError("WAL file unavailable")
+
+    files_to_check = [source_path] + [
+        Path(f"{source_path}{suffix}") for suffix in suffixes
+    ]
+    before = [_source_stat(path) for path in files_to_check]
+    shutil.copyfile(source_path, temp_path)
+    for suffix in suffixes:
+        shutil.copyfile(Path(f"{source_path}{suffix}"), Path(f"{temp_path}{suffix}"))
+    after = [_source_stat(path) for path in files_to_check]
+    if before != after:
+        # The browser kept writing; a quick_check-passing copy is still usable.
+        logger.info("WAL snapshot source changed during copy: %s", source_path)
+
+    # Open read-write so SQLite can recover/checkpoint the WAL into the copy.
+    _assert_valid_database(temp_path, writable=True)
 
 
 def _get_chromium_profiles(base: Path, db_file: str) -> List[Path]:
@@ -157,20 +376,30 @@ class Browser:
         path_hash = hashlib.md5(str(self.database_path).encode("utf-8")).hexdigest()[:8]
         cache_name = f"bh_{safe_pc}_{safe_name}_{path_hash}_cache.sqlite"
         target = self.cache_dir / cache_name
+        source_key = str(self.database_path).lower()
 
-        # Check if we already have a cached copy that is up to date.
+        # Check if we already have a cached copy that is up to date (including WAL).
         try:
             if not force_refresh and target.exists():
-                source_mtime = self.database_path.stat().st_mtime
-                target_mtime = target.stat().st_mtime
-                if source_mtime <= target_mtime:
+                if _freshness_mtime(self.database_path) <= _freshness_mtime(target):
                     return str(target)
         except OSError:
             pass  # Fallback to copying if stat fails
 
-        temp_path = None
+        # While the browser is known to be locked, reuse a valid cached copy
+        # immediately instead of stalling on every search.
+        if (
+            not force_refresh
+            and target.exists()
+            and time.monotonic() < _LOCKED_UNTIL.get(source_key, 0)
+            and _valid_cache(target)
+        ):
+            return str(target)
+
+        wal_source = _is_wal_database(self.database_path)
         last_err = None
         for attempt in range(3):
+            temp_path = None
             try:
                 temp_fd, temp_name = tempfile.mkstemp(
                     prefix=f".{target.name}.", suffix=".tmp", dir=self.cache_dir
@@ -178,45 +407,61 @@ class Browser:
                 os.close(temp_fd)
                 temp_path = Path(temp_name)
 
-                source_uri = f"{self.database_path.as_uri()}?mode=ro"
-                source_connection = None
-                destination_connection = None
                 try:
-                    source_connection = sqlite3.connect(source_uri, uri=True)
-                    destination_connection = sqlite3.connect(str(temp_path))
-                    source_connection.backup(destination_connection)
-                    destination_connection.commit()
-                    check = destination_connection.execute(
-                        "PRAGMA quick_check"
-                    ).fetchone()
-                    if not check or check[0] != "ok":
-                        raise sqlite3.DatabaseError(
-                            f"SQLite integrity check failed for '{self.database_path}'"
-                        )
-                finally:
-                    if source_connection:
-                        source_connection.close()
-                    if destination_connection:
-                        destination_connection.close()
+                    _snapshot_via_backup(self.database_path, temp_path)
+                except (DatabaseLocked, BackupTimeout, sqlite3.Error, OSError) as e:
+                    if not isinstance(e, (DatabaseLocked, BackupTimeout)) and not _is_locked_error(e):
+                        raise
+                    last_err = e
+                    _LOCKED_UNTIL[source_key] = time.monotonic() + LOCKED_CACHE_COOLDOWN
+                    logger.info("Browser database is locked for %s: %s", self.database_path, e)
+                    if not self._fallback_snapshot(target, temp_path, wal_source):
+                        _cleanup_temp_staged(temp_path)
+                        return str(target)
 
-                os.replace(temp_path, target)
-                temp_path = None
-                break
+                _publish_cache(target, temp_path, _staged_companions(temp_path))
+                _LOCKED_UNTIL.pop(source_key, None)
+                return str(target)
+            except HistoryUnavailable:
+                raise
             except (OSError, sqlite3.Error) as e:
                 last_err = e
-                if temp_path:
-                    try:
-                        temp_path.unlink()
-                    except OSError:
-                        pass
-                    temp_path = None
+                if _is_locked_error(e) or isinstance(e, (DatabaseLocked, BackupTimeout)):
+                    logger.info(
+                        "History cache refresh deferred for %s: %s",
+                        self.database_path,
+                        e,
+                    )
+                else:
+                    logger.warning(
+                        "History cache refresh failed for %s: %s",
+                        self.database_path,
+                        e,
+                        exc_info=True,
+                    )
+                _cleanup_temp_staged(temp_path)
                 time.sleep(0.05 * (attempt + 1))
-        else:
-            raise OSError(
-                f"Failed copying history DB for '{self.name}' from '{self.database_path}' to '{target}': {last_err}"
-            )
 
-        return str(target)
+        if _valid_cache(target):
+            return str(target)
+        raise HistoryUnavailable("history is temporarily unavailable")
+
+    def _fallback_snapshot(
+        self, target: Path, temp_path: Path, wal_source: bool
+    ) -> bool:
+        """Best-effort copy when SQLite backup cannot lock the browser DB.
+
+        Returns False when a valid existing cache should be used instead.
+        """
+        if not wal_source:
+            _snapshot_via_copy(self.database_path, temp_path)
+            return True
+
+        # For WAL databases, prefer a valid existing cache over a racy copy.
+        if _valid_cache(target):
+            return False
+        _snapshot_via_wal_copy(self.database_path, temp_path)
+        return True
 
     def history(
         self,
