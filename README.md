@@ -2,6 +2,8 @@
 
 The Browser History Plugin allows you to search your past web browsing directly from Flow Launcher. Whether you need to find an article you read yesterday or a website you visited weeks ago, this tool helps you find it instantly just by typing.
 
+**[Project's Discord Server](https://discord.gg/xnQyhVUuPr)**
+
 ## Features
 
 * **Universal Search:** Search across all your installed browsers at the same time.
@@ -30,7 +32,7 @@ pm install Browser History V2 by Fahim Ahmed
 
 **Manual Installation:**
 
-1. Download [latest release](https://github.com/fahim-ahmed05/browser-history-v2/releases/latest/download/browser-history-v2.zip) from GitHub.
+1. Download [latest release](https://github.com/fahimbtw/browser-history-v2/releases/latest/download/browser-history-v2.zip) from GitHub.
 2. Open Flow Launcher **Settings** and go to **Plugin Store**.
 3. Click on **Install plugin from local path** button on the top right corner.
 4. Select the downloaded `.zip` file and click **Open**.
@@ -85,8 +87,8 @@ To prevent search errors while your browser is open and actively locking the his
 
 If the plugin isn't working as expected, or if you have an idea to make it better, please let me know on GitHub:
 
-1. Go to the **[Issues](https://github.com/fahim-ahmed05/browser-history-v2/issues)** tab on GitHub page.
-2. Click **[New Issue](https://github.com/fahim-ahmed05/browser-history-v2/issues/new/choose)**.
+1. Go to the **[Issues](https://github.com/fahimbtw/browser-history-v2/issues)** tab on GitHub page.
+2. Click **[New Issue](https://github.com/fahimbtw/browser-history-v2/issues/new/choose)**.
 3. Describe what is going wrong. If you are seeing an error message in Flow Launcher, please include what it says.
 4. Add screenshots or a short video if you can, to help show the problem.
 
